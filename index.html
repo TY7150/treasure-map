@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>보물지도</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Noto Sans KR",sans-serif;color:#1c2330}
+#map{position:absolute;inset:0}
+#join{position:fixed;inset:0;z-index:3000;background:#f4f7fb;display:flex;flex-direction:column;justify-content:center;gap:12px;padding:28px}
+#join h1{margin:0 0 4px;font-size:26px}
+input[type=text],button{font-size:16px;padding:11px;border-radius:8px;border:1px solid #c5ccd8;box-sizing:border-box;font-family:inherit}
+button.p{background:#1a73e8;color:#fff;border:0}
+button:disabled{opacity:.5}
+#use{position:fixed;top:calc(8px + env(safe-area-inset-top,0px));right:8px;z-index:1000;background:#fffffff2;border-radius:8px;padding:6px 9px;font-size:11px;line-height:1.5;box-shadow:0 1px 4px #0003}
+#use .w{color:#c5221f;font-weight:700}
+#loc{position:fixed;right:12px;bottom:calc(24px + env(safe-area-inset-bottom,0px));z-index:1000;width:48px;height:48px;border-radius:50%;border:0;background:#fff;box-shadow:0 1px 6px #0004;font-size:22px;padding:0}
+.pin{width:22px;height:22px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);border:2px solid #fff;box-shadow:0 1px 4px #0006}
+.pop{width:230px;display:flex;flex-direction:column;gap:7px;font-size:14px}
+.pop img.th{width:100%;max-height:150px;object-fit:cover;border-radius:6px;background:#e8ecf2;min-height:40px}
+.pop small{color:#667085}
+.row{display:flex;gap:6px}.row button{flex:1;padding:9px 4px;font-size:14px}
+#big{position:fixed;inset:0;z-index:4000;background:#000e;display:none;align-items:center;justify-content:center}
+#big img{max-width:100%;max-height:100%}
+</style></head><body>
+<div id="map"></div>
+<div id="use">불러오는 중…</div>
+<button id="loc" aria-label="내 위치">◎</button>
+<div id="big"><img alt=""></div>
+<div id="join" style="display:none">
+  <h1>보물지도</h1>
+  <input id="code" type="text" placeholder="초대 코드" autocomplete="off">
+  <input id="nick" type="text" placeholder="닉네임 (20자 이하)" maxlength="20">
+  <button id="go" class="p">입장</button>
+  <div id="msg" style="color:#c5221f;min-height:20px"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.4/dist/umd/supabase.js"></script>
+<script>
+const URL_='https://ortngpjkxnclzvbdfdhz.supabase.co', KEY='sb_publishable_CR1HWS0XntbmOCUG4kikRg_AVQKMbaX';
+const sb=supabase.createClient(URL_,KEY);
+const $=(t,p={},...c)=>{const e=Object.assign(document.createElement(t),p);e.append(...c);return e};
+const G=id=>document.getElementById(id);
+let me='',map,last,meDot,items=new Map(),marks=new Map(),cache=new Map();
+const mk=()=>'eg'+new Date().toISOString().slice(0,7);
+const eg=()=>+localStorage.getItem(mk())||0;
+const addEg=n=>{try{localStorage.setItem(mk(),eg()+n)}catch(e){}};
+const MB=b=>(b/1048576).toFixed(1);
+
+function fail(e){
+  if(e&&(e.status===402||/402/.test(e.message||''))) alert('이번 달 서버 사용 한도를 넘어 잠시 사용할 수 없어요. 다음 달 초에 다시 열려요.');
+  else alert('문제가 생겼어요: '+(e.message||e));
+}
+
+async function init(){
+  let {data:{session}}=await sb.auth.getSession();
+  if(!session){const r=await sb.auth.signInAnonymously(); if(r.error){showJoin(r.error.message);return}}
+  const {data}=await sb.from('members').select('nickname').maybeSingle();
+  if(data){me=data.nickname;start()}else showJoin();
+}
+function showJoin(err){
+  G('join').style.display='flex'; G('msg').textContent=err||'';
+  G('nick').value=localStorage.getItem('nick')||'';
+  G('go').onclick=async()=>{
+    const n=G('nick').value.trim(),c=G('code').value.trim();
+    if(!n||!c){G('msg').textContent='코드와 닉네임을 입력하세요.';return}
+    G('go').disabled=true;
+    const {error}=await sb.rpc('join_group',{p_code:c,p_nick:n});
+    G('go').disabled=false;
+    if(error){G('msg').textContent=error.message;return}
+    localStorage.setItem('nick',n);me=n;G('join').style.display='none';start();
+  };
+}
+
+async function shrink(file,max,q){
+  const b=await createImageBitmap(file,{imageOrientation:'from-image'});
+  const s=Math.min(1,max/Math.max(b.width,b.height));
+  const c=$('canvas',{width:Math.round(b.width*s),height:Math.round(b.height*s)});
+  c.getContext('2d').drawImage(b,0,0,c.width,c.height);
+  return new Promise(r=>c.toBlob(r,'image/jpeg',q));
+}
+async function upPhoto(file){
+  const id=crypto.randomUUID(),a=id+'.jpg',t=id+'_t.jpg',st=sb.storage.from('photos');
+  const big=await shrink(file,1280,.7),th=await shrink(file,200,.6);
+  let r=await st.upload(a,big,{contentType:'image/jpeg'}); if(r.error)throw r.error;
+  r=await st.upload(t,th,{contentType:'image/jpeg'}); if(r.error){await st.remove([a]);throw r.error}
+  return {photo_path:a,thumb_path:t};
+}
+async function blobUrl(path){
+  if(cache.has(path))return cache.get(path);
+  const {data,error}=await sb.storage.from('photos').createSignedUrl(path,300); if(error)throw error;
+  const b=await (await fetch(data.signedUrl)).blob(); addEg(b.size);
+  const u=URL.createObjectURL(b); cache.set(path,u); return u;
+}
+
+function icon(a){return L.divIcon({className:'',html:`<div class="pin" style="background:${a?'#1a73e8':'#9aa0a6'}"></div>`,iconSize:[22,22],iconAnchor:[11,24]})}
+function put(t){
+  items.set(t.id,t); let m=marks.get(t.id);
+  if(m)m.setIcon(icon(t.active));
+  else{m=L.marker([t.lat,t.lng],{icon:icon(t.active)}).addTo(map).on('click',()=>view(t.id));marks.set(t.id,m)}
+}
+const pop=(ll,node)=>L.popup({offset:[0,-24],minWidth:230}).setLatLng(ll).setContent(node).openOn(map);
+
+function view(id){
+  const t=items.get(id),n=$('div',{className:'pop'});
+  if(t.thumb_path){
+    const im=$('img',{className:'th',alt:'사진'});
+    blobUrl(t.thumb_path).then(u=>im.src=u).catch(()=>{});
+    im.onclick=async()=>{try{G('big').firstChild.src=await blobUrl(t.photo_path);G('big').style.display='flex'}catch(e){fail(e)}};
+    n.append(im);
+  }
+  n.append($('div',{textContent:t.comment||'(코멘트 없음)'}),
+    $('div',{textContent:t.active?'● 활성':'● 비활성',style:`color:${t.active?'#1a73e8':'#80868b'}`}),
+    $('small',{textContent:`마지막 수정: ${new Date(t.updated_at).toLocaleString('ko-KR')} · ${t.updated_by||''}`}),
+    $('button',{textContent:'수정',onclick:()=>form(t,[t.lat,t.lng])}));
+  pop([t.lat,t.lng],n);
+}
+
+function form(t,ll){
+  const n=$('div',{className:'pop'});
+  const cm=$('input',{type:'text',maxLength:100,placeholder:'한 줄 코멘트 (예: 1층, 비번 0000)',value:t?t.comment:''});
+  const pv=$('img',{className:'th',style:'display:none',alt:'미리보기'});
+  let file=null;
+  const pick=cam=>{const i=$('input',{type:'file',accept:'image/*'});if(cam)i.setAttribute('capture','environment');
+    i.onchange=()=>{file=i.files[0];if(file){pv.src=URL.createObjectURL(file);pv.style.display='block'}};i.click()};
+  const cb=$('input',{type:'checkbox',checked:t?t.active:true});
+  const ok=$('button',{className:'p',textContent:t?'저장':'등록'});
+  n.append(cm,$('div',{className:'row'},$('button',{textContent:'갤러리',onclick:()=>pick(false)}),$('button',{textContent:'카메라',onclick:()=>pick(true)})),pv);
+  if(t)n.append($('label',{},cb,' 활성 (끄면 회색 핀)'));
+  n.append(ok);
+  ok.onclick=async()=>{
+    ok.disabled=true;ok.textContent='처리 중…';
+    let ph={};
+    try{
+      if(file)ph=await upPhoto(file);
+      let row;
+      if(t){
+        const {data,error}=await sb.from('treasures').update({comment:cm.value.trim(),active:cb.checked,...ph}).eq('id',t.id).eq('version',t.version).select();
+        if(error)throw error;
+        if(!data.length){
+          if(ph.photo_path)await sb.storage.from('photos').remove([ph.photo_path,ph.thumb_path]);
+          alert('다른 사람이 먼저 수정했어요. 최신 내용을 불러올게요.');
+          const r=await sb.from('treasures').select('*').eq('id',t.id).single(); if(r.data){put(r.data);view(t.id)} return;
+        }
+        row=data[0];
+        if(ph.photo_path){const old=[t.photo_path,t.thumb_path].filter(Boolean);if(old.length)await sb.storage.from('photos').remove(old)}
+      }else{
+        const {data,error}=await sb.from('treasures').insert({lat:ll[0],lng:ll[1],comment:cm.value.trim(),...ph}).select().single();
+        if(error)throw error; row=data;
+      }
+      put(row);view(row.id);usage();
+    }catch(e){
+      if(ph.photo_path&&!t)await sb.storage.from('photos').remove([ph.photo_path,ph.thumb_path]);
+      ok.disabled=false;ok.textContent=t?'저장':'등록';fail(e);
+    }
+  };
+  pop(ll,n);
+}
+
+async function usage(){
+  const {data}=await sb.rpc('usage_stats'); if(!data)return;
+  const row=(name,v,max)=>`<div class="${v/max>=.7?'w':''}">${name} ${MB(v)} / ${max/1048576>=1024?(max/1073741824)+'GB':(max/1048576)+'MB'}</div>`;
+  G('use').innerHTML=row('DB',data.db,524288000)+row('사진',data.storage,1073741824)+
+    `<div class="${eg()/5368709120>=.7?'w':''}">전송 ${MB(eg())}MB (내 폰 추정 · 한도 5GB)</div>`;
+}
+
+async function start(){
+  G('join').style.display='none';
+  map=L.map('map',{zoomControl:false}).setView([37.5665,126.978],13);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+  map.on('contextmenu',e=>form(null,[e.latlng.lat,e.latlng.lng]));
+  navigator.geolocation.watchPosition(p=>{
+    last=[p.coords.latitude,p.coords.longitude];
+    if(!meDot){meDot=L.circleMarker(last,{radius:8,color:'#fff',weight:3,fillColor:'#f57c00',fillOpacity:1}).addTo(map);map.setView(last,16)}
+    else meDot.setLatLng(last);
+  },()=>{},{enableHighAccuracy:true});
+  G('loc').onclick=()=>last?map.setView(last,17):alert('위치 권한을 허용해 주세요.');
+  G('big').onclick=()=>G('big').style.display='none';
+  const {data,error}=await sb.from('treasures').select('*'); if(error)fail(error); else data.forEach(put);
+  sb.channel('t').on('postgres_changes',{event:'*',schema:'public',table:'treasures'},p=>{if(p.new&&p.new.id)put(p.new)}).subscribe();
+  usage(); setInterval(usage,300000);
+}
+init();
+</script></body></html>
